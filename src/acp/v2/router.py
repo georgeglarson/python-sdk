@@ -89,9 +89,9 @@ def build_agent_router_v2(agent: Any, use_unstable_protocol: bool = False) -> Me
         ("session_resume", ResumeSessionRequest, "resume_session", False),
         ("session_close", CloseSessionRequest, "close_session", False),
         ("auth_logout", LogoutAuthRequest, "logout", False),
-        ("nes_start", StartNesRequest, "start_nes", False),
-        ("nes_suggest", SuggestNesRequest, "suggest_nes", False),
-        ("nes_close", CloseNesRequest, "close_nes", False),
+        ("nes_start", StartNesRequest, "start_nes", True),
+        ("nes_suggest", SuggestNesRequest, "suggest_nes", True),
+        ("nes_close", CloseNesRequest, "close_nes", True),
     )
     for method_key, model, handler_name, unstable in request_routes:
         router.route_request(
@@ -115,13 +115,13 @@ def build_agent_router_v2(agent: Any, use_unstable_protocol: bool = False) -> Me
     notification_routes = (
         ("session_cancel", CancelSessionNotification, "cancel", False),
         ("mcp_message", MessageMcpNotification, "mcp_notification", True),
-        ("nes_accept", AcceptNesNotification, "accept_nes", False),
-        ("nes_reject", RejectNesNotification, "reject_nes", False),
-        ("document_did_open", DidOpenDocumentNotification, "did_open_document", False),
-        ("document_did_change", DidChangeDocumentNotification, "did_change_document", False),
-        ("document_did_close", DidCloseDocumentNotification, "did_close_document", False),
-        ("document_did_save", DidSaveDocumentNotification, "did_save_document", False),
-        ("document_did_focus", DidFocusDocumentNotification, "did_focus_document", False),
+        ("nes_accept", AcceptNesNotification, "accept_nes", True),
+        ("nes_reject", RejectNesNotification, "reject_nes", True),
+        ("document_did_open", DidOpenDocumentNotification, "did_open_document", True),
+        ("document_did_change", DidChangeDocumentNotification, "did_change_document", True),
+        ("document_did_close", DidCloseDocumentNotification, "did_close_document", True),
+        ("document_did_save", DidSaveDocumentNotification, "did_save_document", True),
+        ("document_did_focus", DidFocusDocumentNotification, "did_focus_document", True),
     )
     for method_key, model, handler_name, unstable in notification_routes:
         router.route_notification(AGENT_METHODS[method_key], model, agent, handler_name, unstable=unstable)

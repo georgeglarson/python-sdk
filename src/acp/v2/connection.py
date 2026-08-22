@@ -10,7 +10,7 @@ from pydantic import TypeAdapter
 
 from .._transport import Transport
 from ..connection import Connection
-from ..utils import compatible_class, notify_model, request_model, serialize_params
+from ..utils import notify_model, request_model, serialize_params
 from .meta import CLIENT_METHODS
 from .router import build_agent_router_v2
 from .schema import (
@@ -32,6 +32,7 @@ from .schema import (
     ConnectMcpResponse,
     CreateFormRequestElicitationRequest,
     CreateFormSessionElicitationRequest,
+    CreateOtherElicitationRequest,
     CreateUrlRequestElicitationRequest,
     CreateUrlSessionElicitationRequest,
     DeclineElicitationResponse,
@@ -98,6 +99,7 @@ CreateElicitationRequest: TypeAlias = (
     | CreateFormRequestElicitationRequest
     | CreateUrlSessionElicitationRequest
     | CreateUrlRequestElicitationRequest
+    | CreateOtherElicitationRequest
 )
 CreateElicitationResponse: TypeAlias = (
     AcceptElicitationResponse | DeclineElicitationResponse | CancelElicitationResponse | OtherElicitationResponse
@@ -106,7 +108,6 @@ _ELICITATION_RESPONSE_ADAPTER = TypeAdapter(CreateElicitationResponse)
 
 
 @final
-@compatible_class
 class AgentSideConnection:
     """Opt-in agent-side connection for the unstable ACP v2 draft."""
 

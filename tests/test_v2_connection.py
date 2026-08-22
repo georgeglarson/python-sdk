@@ -49,6 +49,18 @@ class _RecordingTransport:
         pass
 
 
+class _BlockingTransport(_RecordingTransport):
+    def __init__(self) -> None:
+        super().__init__()
+        self.send_started = asyncio.Event()
+        self.release_send = asyncio.Event()
+
+    async def send(self, message: dict[str, Any]) -> None:
+        self.sent.append(dict(message))
+        self.send_started.set()
+        await self.release_send.wait()
+
+
 def _connection() -> tuple[AgentSideConnection, _RecordingConnection]:
     connection = object.__new__(AgentSideConnection)
     recording = _RecordingConnection()
@@ -128,16 +140,18 @@ async def test_permission_and_elicitation_responses_are_validated():
 
 
 def test_every_declared_client_method_has_an_outbound_operation():
-    method_operations = {
-        CLIENT_METHODS["session_request_permission"]: {"request"},
-        CLIENT_METHODS["session_update"]: {"notification"},
-        CLIENT_METHODS["mcp_connect"]: {"request"},
-        CLIENT_METHODS["mcp_message"]: {"request", "notification"},
-        CLIENT_METHODS["mcp_disconnect"]: {"request"},
-        CLIENT_METHODS["elicitation_create"]: {"request"},
-        CLIENT_METHODS["elicitation_complete"]: {"notification"},
+    operations = {
+        "session_request_permission": ("request_permission",),
+        "session_update": ("session_update",),
+        "mcp_connect": ("connect_mcp",),
+        "mcp_message": ("mcp_message", "mcp_notification"),
+        "mcp_disconnect": ("disconnect_mcp",),
+        "elicitation_create": ("create_elicitation",),
+        "elicitation_complete": ("complete_elicitation",),
     }
-    assert set(method_operations) == set(CLIENT_METHODS.values())
+    assert set(operations) == set(CLIENT_METHODS)
+    for operation_names in operations.values():
+        assert all(hasattr(AgentSideConnection, name) for name in operation_names)
 
 
 @pytest.mark.asyncio
@@ -187,4 +201,86 @@ async def test_protocol_cancel_request_ignores_unknown_ids():
     })
 
     assert transport.sent == []
+    await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_protocol_cancel_request_before_dispatch_skips_handler():
+    called = False
+
+    async def handler(method: str, params: Any, notification: bool) -> Any:
+        nonlocal called
+        called = True
+
+    transport = _RecordingTransport()
+    connection = Connection(handler, transport, listening=False)
+    message = {"jsonrpc": "2.0", "id": "queued", "method": "session/prompt", "params": {}}
+    connection._queued_request_ids.add("queued")
+    connection._cancel_request({"requestId": "queued"})
+
+    await connection._run_request(message)
+
+    assert not called
+    assert transport.sent[0]["error"]["code"] == -32800
+    await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_protocol_cancel_request_during_response_send_does_not_send_twice():
+    async def handler(method: str, params: Any, notification: bool) -> str:
+        return "done"
+
+    transport = _BlockingTransport()
+    connection = Connection(handler, transport, listening=False)
+    request = asyncio.create_task(
+        connection._run_request({"jsonrpc": "2.0", "id": "responding", "method": "test", "params": {}})
+    )
+    await transport.send_started.wait()
+
+    connection._cancel_request({"requestId": "responding"})
+    connection._cancel_request({"requestId": "responding"})
+    transport.release_send.set()
+    await request
+
+    assert transport.sent == [{"jsonrpc": "2.0", "id": "responding", "result": "done"}]
+    await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_duplicate_cancel_during_cancelled_response_send_is_ignored():
+    started = asyncio.Event()
+
+    async def handler(method: str, params: Any, notification: bool) -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    transport = _BlockingTransport()
+    connection = Connection(handler, transport, listening=False)
+    request = asyncio.create_task(
+        connection._run_request({"jsonrpc": "2.0", "id": "cancelled", "method": "test", "params": {}})
+    )
+    await started.wait()
+    connection._cancel_request({"requestId": "cancelled"})
+    await transport.send_started.wait()
+
+    connection._cancel_request({"requestId": "cancelled"})
+    transport.release_send.set()
+    await request
+
+    assert len(transport.sent) == 1
+    assert transport.sent[0]["error"]["code"] == -32800
+    await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_unhashable_request_id_does_not_tear_down_processing():
+    async def handler(method: str, params: Any, notification: bool) -> str:
+        return "done"
+
+    transport = _RecordingTransport()
+    connection = Connection(handler, transport, listening=False)
+
+    await connection._run_request({"jsonrpc": "2.0", "id": [1], "method": "test", "params": {}})
+
+    assert transport.sent == [{"jsonrpc": "2.0", "id": [1], "result": "done"}]
     await connection.close()
