@@ -199,12 +199,64 @@ DEFAULT_VALUE_OVERRIDES = {
 }
 
 
+@dataclass(frozen=True)
+class GenerationPolicy:
+    """All schema-version-specific inputs to generation and post-processing."""
+
+    union_variants: dict[str, tuple[str | None, ...]]
+    extensible_unions: dict[str, str]
+    enum_literal_types: tuple[str, ...]
+    string_enum_types: tuple[str, ...]
+    public_root_models: set[str]
+    field_type_overrides: dict[tuple[str, str], str]
+    default_value_overrides: dict[tuple[str, str], str]
+    inject_v1_schema_aliases: bool
+    expand_union_refs: tuple[str, ...] = ()
+
+
+V1_POLICY = GenerationPolicy(
+    union_variants=UNION_VARIANT_MODELS,
+    extensible_unions=EXTENSIBLE_UNIONS,
+    enum_literal_types=ENUM_LITERAL_TYPES,
+    string_enum_types=STRING_ENUM_TYPES,
+    public_root_models=PUBLIC_ROOT_MODELS,
+    field_type_overrides=FIELD_TYPE_OVERRIDES,
+    default_value_overrides=DEFAULT_VALUE_OVERRIDES,
+    inject_v1_schema_aliases=True,
+)
+
+
+def _policy_for_target(target: SchemaTarget) -> GenerationPolicy:
+    if target.name == "v1":
+        return V1_POLICY
+    if target.name == "v2":
+        from scripts.gen_schema_v2_variants import (
+            EXTENSIBLE_UNIONS_V2,
+            STRING_ENUM_TYPES_V2,
+            UNION_VARIANT_MODELS_V2,
+        )
+
+        return GenerationPolicy(
+            union_variants=UNION_VARIANT_MODELS_V2,
+            extensible_unions=EXTENSIBLE_UNIONS_V2,
+            enum_literal_types=(),
+            string_enum_types=STRING_ENUM_TYPES_V2,
+            public_root_models={"AgentResponse", "ClientResponse", "ElicitationFormMode", "ElicitationUrlMode"},
+            field_type_overrides={},
+            default_value_overrides={},
+            inject_v1_schema_aliases=False,
+            expand_union_refs=("SessionUpdate",),
+        )
+    raise ValueError(f"No generation policy for schema target {target.name!r}")
+
+
 def main() -> None:
     generate_schema()
 
 
 def generate_schema(target: SchemaTarget | None = None) -> None:
     target = target or V1_TARGET
+    policy = _policy_for_target(target)
     if not target.schema_json.exists():
         print(
             f"Schema file missing. Ensure {target.schema_json.relative_to(ROOT)} exists "
@@ -214,7 +266,7 @@ def generate_schema(target: SchemaTarget | None = None) -> None:
         sys.exit(1)
 
     schema = _load_schema(target.schema_json)
-    codegen_schema = _preprocess_schema_for_codegen(schema)
+    codegen_schema = _preprocess_schema_for_codegen(schema, policy)
     generated = generate(
         codegen_schema,
         input_file_type=InputFileType.JsonSchema,
@@ -228,7 +280,7 @@ def generate_schema(target: SchemaTarget | None = None) -> None:
         use_standard_collections=False,
         use_union_operator=False,
         use_one_literal_as_default=True,
-        type_overrides=dict.fromkeys(STRING_ENUM_TYPES, "builtins.str"),
+        type_overrides=dict.fromkeys(policy.string_enum_types, "builtins.str"),
         additional_imports=["enum.Enum"],
         validators=_build_validators_config(codegen_schema),
         formatters=[Formatter.BLACK, Formatter.ISORT],
@@ -239,7 +291,7 @@ def generate_schema(target: SchemaTarget | None = None) -> None:
     )
     if not isinstance(generated, str):
         raise TypeError("Schema generation did not produce a single Python module")
-    content = postprocess_generated_schema(generated, schema)
+    content = postprocess_generated_schema(generated, schema, policy)
     target.schema_out.parent.mkdir(parents=True, exist_ok=True)
     target.schema_out.write_text(content, encoding="utf-8")
 
@@ -255,20 +307,32 @@ def _union_combinator(schema: dict[str, Any]) -> str | None:
     return next((key for key in COMBINATOR_KEYS if key in schema), None)
 
 
-def _preprocess_schema_for_codegen(schema: dict[str, Any]) -> dict[str, Any]:
+def _preprocess_schema_for_codegen(schema: dict[str, Any], policy: GenerationPolicy | None = None) -> dict[str, Any]:
+    policy = policy or V1_POLICY
     schema = _normalize_catchall_unions(schema)
     defs = schema.get("$defs", {})
+    for name in policy.expand_union_refs:
+        definition = defs[name]
+        combinator = _union_combinator(definition)
+        if combinator is None:
+            raise ValueError(f"{name} is not a union")
+        definition[combinator] = [
+            variant for member in definition[combinator] for variant in _expand_pure_union_refs(member, defs)
+        ]
     schema = _distribute_composed_object_schemas(schema, defs)
-    return _name_union_variants(schema)
+    return _name_union_variants(schema, policy.union_variants)
 
 
-def _name_union_variants(schema: dict[str, Any]) -> dict[str, Any]:
+def _name_union_variants(
+    schema: dict[str, Any], union_variants: dict[str, tuple[str | None, ...]] | None = None
+) -> dict[str, Any]:
     """Promote inline union members to named definitions before code generation."""
+    union_variants = union_variants or UNION_VARIANT_MODELS
     defs = schema.get("$defs", {})
-    name_collisions = _variant_name_collisions(defs)
+    name_collisions = _variant_name_collisions(defs, union_variants)
     prepared_defs: dict[str, Any] = {}
     for name, definition in defs.items():
-        variant_names = UNION_VARIANT_MODELS.get(name)
+        variant_names = union_variants.get(name)
         if variant_names is not None:
             combinator = _union_combinator(definition)
             members = definition.get(combinator, [])
@@ -361,6 +425,28 @@ def _expand_allof_variants(node: Any, defs: dict[str, Any]) -> list[Any]:
     return variants
 
 
+def _expand_pure_union_refs(node: Any, defs: dict[str, Any]) -> list[Any]:
+    """Expand allOf references even when the referenced union has no common fields."""
+    if not isinstance(node, dict):
+        return [node]
+    variants = [{key: value for key, value in node.items() if key != "allOf"}]
+    for item in node.get("allOf", []):
+        ref = item.get("$ref") if isinstance(item, dict) else None
+        ref_name = ref.removeprefix("#/$defs/") if isinstance(ref, str) and ref.startswith("#/$defs/") else None
+        target = defs.get(ref_name) if ref_name else None
+        combinator = _union_combinator(target) if isinstance(target, dict) else None
+        if combinator and isinstance(target, dict):
+            options = [variant for option in target[combinator] for variant in _expand_allof_variants(option, defs)]
+        else:
+            options = [item]
+        variants = [
+            _merge_object_schemas(base, option) if isinstance(option, dict) else base
+            for base in variants
+            for option in options
+        ]
+    return variants
+
+
 def _expand_object_union(node: dict[str, Any], defs: dict[str, Any]) -> list[Any]:
     combinator = _union_combinator(node) if "properties" in node else None
     if combinator is None:
@@ -403,18 +489,20 @@ def _schema_field_name(name: str) -> str:
     return re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
 
 
-def postprocess_generated_schema(content: str, schema: dict[str, Any]) -> str:
+def postprocess_generated_schema(content: str, schema: dict[str, Any], policy: GenerationPolicy | None = None) -> str:
+    policy = policy or V1_POLICY
     # Type overrides for builtins are rendered as imports by the generator, but the
     # annotations should continue to use Python's builtin `str` directly.
     content = content.replace("from builtins import str\n", "")
-    content = _rename_variant_collisions(content, schema)
+    content = _rename_variant_collisions(content, schema, policy.union_variants)
 
-    content = _apply_model_overrides(content)
-    content = _inject_catchall_validators(content, schema)
-    content = _inject_schema_aliases(content)
+    content = _apply_model_overrides(content, policy)
+    content = _inject_catchall_validators(content, schema, policy.extensible_unions)
+    if policy.inject_v1_schema_aliases:
+        content = _inject_schema_aliases(content)
 
-    content = _inject_enum_aliases(content, schema)
-    content = _remove_unreferenced_root_models(content)
+    content = _inject_enum_aliases(content, schema, policy.enum_literal_types)
+    content = _remove_unreferenced_root_models(content, policy.public_root_models)
     content = _enable_root_model_attribute_docstrings(content)
     return content.rstrip() + "\n"
 
@@ -430,15 +518,20 @@ def _build_header(target: SchemaTarget | None = None) -> str:
     return "\n".join(header_lines)
 
 
-def _rename_variant_collisions(content: str, schema: dict[str, Any]) -> str:
-    for name in _variant_name_collisions(schema.get("$defs", {})):
+def _rename_variant_collisions(
+    content: str, schema: dict[str, Any], union_variants: dict[str, tuple[str | None, ...]] | None = None
+) -> str:
+    for name in _variant_name_collisions(schema.get("$defs", {}), union_variants):
         content = re.sub(rf"\b{re.escape(name)}\b", f"_{name}", content)
         content = re.sub(rf"\b{re.escape(name)}Variant\b", name, content)
     return content
 
 
-def _variant_name_collisions(defs: dict[str, Any]) -> set[str]:
-    public_names = {name for names in UNION_VARIANT_MODELS.values() for name in names if name}
+def _variant_name_collisions(
+    defs: dict[str, Any], union_variants: dict[str, tuple[str | None, ...]] | None = None
+) -> set[str]:
+    union_variants = union_variants or UNION_VARIANT_MODELS
+    public_names = {name for names in union_variants.values() for name in names if name}
     return public_names & defs.keys()
 
 
@@ -447,9 +540,8 @@ def _detect_extensible_unions(schema: dict[str, Any]) -> set[str]:
         name
         for name, definition in schema.get("$defs", {}).items()
         if isinstance(definition, dict)
-        and "discriminator" in definition
         and any(
-            isinstance(member, dict) and member.get("title") == "other"
+            isinstance(member, dict) and member.get("title") == "other" and member.get("type") == "object"
             for member in definition.get("anyOf") or definition.get("oneOf") or []
         )
     }
@@ -486,18 +578,35 @@ def _extensible_union_excluded_tags(union_def: dict[str, Any], discriminator: st
     return tuple(tags)
 
 
-def _inject_catchall_validators(content: str, schema: dict[str, Any]) -> str:
+def _inject_catchall_validators(
+    content: str, schema: dict[str, Any], extensible_unions: dict[str, str] | None = None
+) -> str:
+    extensible_unions = EXTENSIBLE_UNIONS if extensible_unions is None else extensible_unions
     detected_unions = _detect_extensible_unions(schema)
-    if detected_unions != set(EXTENSIBLE_UNIONS):
+    if detected_unions != set(extensible_unions):
         raise ValueError(
-            f"Extensible union definitions changed: expected {sorted(EXTENSIBLE_UNIONS)}, "
+            f"Extensible union definitions changed: expected {sorted(extensible_unions)}, "
             f"found {sorted(detected_unions)}"
         )
 
     defs = schema.get("$defs", {})
-    for union_name, catchall_class in EXTENSIBLE_UNIONS.items():
+    for union_name, catchall_class in extensible_unions.items():
         union_def = defs[union_name]
-        discriminator = union_def["discriminator"]["propertyName"]
+        discriminator = union_def.get("discriminator", {}).get("propertyName")
+        if not discriminator:
+            members = union_def.get("anyOf") or union_def.get("oneOf") or []
+            discriminator = next(
+                (
+                    name
+                    for member in members
+                    if isinstance(member, dict) and member.get("title") != "other"
+                    for name, prop in member.get("properties", {}).items()
+                    if isinstance(prop, dict) and "const" in prop
+                ),
+                None,
+            )
+        if not discriminator:
+            raise ValueError(f"{union_name} has no inferable discriminator field")
         tags = _extensible_union_excluded_tags(union_def, discriminator)
         if not tags:
             raise ValueError(f"{union_name} catch-all does not exclude known discriminator values")
@@ -611,10 +720,11 @@ def _inject_schema_aliases(content: str) -> str:
     return "".join(lines)
 
 
-def _apply_model_overrides(content: str) -> str:
+def _apply_model_overrides(content: str, policy: GenerationPolicy | None = None) -> str:
+    policy = policy or V1_POLICY
     fields = _generated_fields(content)
     edits: list[tuple[ast.expr, str]] = []
-    for (class_name, field_name), new_type in FIELD_TYPE_OVERRIDES.items():
+    for (class_name, field_name), new_type in policy.field_type_overrides.items():
         field = _generated_field(fields, class_name, field_name)
         annotation = ast.get_source_segment(content, field.annotation)
         if annotation is None or "str" not in annotation:
@@ -622,7 +732,7 @@ def _apply_model_overrides(content: str) -> str:
                 f"Generated annotation for {class_name}.{field_name} is {annotation!r}; expected a string type"
             )
         edits.append((field.annotation, annotation.replace("str", new_type, 1)))
-    for (class_name, field_name), replacement in DEFAULT_VALUE_OVERRIDES.items():
+    for (class_name, field_name), replacement in policy.default_value_overrides.items():
         field = _generated_field(fields, class_name, field_name)
         if field.value is None:
             raise ValueError(f"Generated field {class_name}.{field_name} has no default to override")
@@ -672,15 +782,21 @@ def _apply_source_edits(content: str, edits: list[tuple[ast.expr, str]]) -> str:
     return "".join(lines)
 
 
-def _inject_enum_aliases(content: str, schema: dict[str, Any]) -> str:
+def _inject_enum_aliases(
+    content: str, schema: dict[str, Any], enum_literal_types: tuple[str, ...] | None = None
+) -> str:
+    enum_literal_types = ENUM_LITERAL_TYPES if enum_literal_types is None else enum_literal_types
     enum_lines = []
-    for name in ENUM_LITERAL_TYPES:
+    for name in enum_literal_types:
         definition = schema["$defs"][name]
         values = definition.get("enum") or [option["const"] for option in definition.get("oneOf", [])]
         if not values or not all(isinstance(value, str) for value in values):
             raise ValueError(f"{name} does not define string enum values")
         enum_lines.append(f"{name} = Literal[{', '.join(map(repr, values))}]")
-    block = "\n".join(enum_lines) + '\n\nclass Jsonrpc(Enum):\n    field_2_0 = "2.0"\n\n'
+    block = "\n".join(enum_lines)
+    if block:
+        block += "\n\n"
+    block += 'class Jsonrpc(Enum):\n    field_2_0 = "2.0"\n\n'
     try:
         class_index = content.index("\nclass ")
     except ValueError:
@@ -689,7 +805,7 @@ def _inject_enum_aliases(content: str, schema: dict[str, Any]) -> str:
     return content[:insertion_point] + block + content[insertion_point:]
 
 
-def _remove_unreferenced_root_models(content: str) -> str:
+def _remove_unreferenced_root_models(content: str, public_root_models: set[str] | None = None) -> str:
     tree = ast.parse(content)
     root_models = {
         node.name: node
@@ -701,7 +817,7 @@ def _remove_unreferenced_root_models(content: str) -> str:
         )
     }
 
-    referenced_roots = set(PUBLIC_ROOT_MODELS)
+    referenced_roots = set(public_root_models or PUBLIC_ROOT_MODELS)
     root_dependencies: dict[str, set[str]] = {}
     for statement in tree.body:
         loaded_names = {

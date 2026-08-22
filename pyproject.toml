@@ -33,7 +33,9 @@ Documentation = "https://agentclientprotocol.github.io/python-sdk/"
 
 [dependency-groups]
 dev = [
-    "datamodel-code-generator>=0.71.0",
+    # Generated output is committed and checked byte-for-byte. Bound the minor
+    # because generator releases can change that output without a schema change.
+    "datamodel-code-generator>=0.71.0,<0.72",
     "pytest>=7.2.0",
     "pytest-asyncio>=0.21.0",
     "tox-uv>=1.11.3",

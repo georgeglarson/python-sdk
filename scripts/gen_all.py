@@ -73,23 +73,25 @@ def main() -> None:
 
     version = args.version or os.environ.get("ACP_SCHEMA_VERSION")
     repo = args.repo
-    should_download = _should_download(args, version)
+    ref = resolve_ref(version) if version else _cached_ref(gen_schema.V1_TARGET)
+    target = target_for_ref(ref)
+    should_download = _should_download(args, version, target)
 
     if should_download:
         ref = resolve_ref(version)
-        download_schema(repo, ref)
-    else:
-        ref = resolve_ref(version) if version else _cached_ref()
+        target = target_for_ref(ref)
+        download_schema(repo, ref, target)
 
-    if not (SCHEMA_JSON.exists() and META_JSON.exists()):
-        print("schema/schema.json or schema/meta.json missing; run with --version to fetch them.", file=sys.stderr)
+    if not (target.schema_json.exists() and target.meta_json.exists()):
+        print(f"{target.schema_json} or {target.meta_json} missing; run with --version to fetch them.", file=sys.stderr)
         sys.exit(1)
 
-    gen_schema.generate_schema()
-    gen_meta.generate_meta()
-    gen_signature.gen_signature(ROOT / "src" / "acp")
+    gen_schema.generate_schema(target)
+    gen_meta.generate_meta(target)
+    if target == gen_schema.V1_TARGET:
+        gen_signature.gen_signature(ROOT / "src" / "acp")
     if args.format_output:
-        format_generated_files()
+        format_generated_files(target)
 
     if ref:
         print(f"Generated schema using ref: {ref}")
@@ -97,32 +99,38 @@ def main() -> None:
         print("Generated schema using local schema files")
 
 
-def format_generated_files() -> None:
-    files = [
-        ROOT / "src" / "acp" / "schema.py",
-        ROOT / "src" / "acp" / "meta.py",
-        ROOT / "src" / "acp" / "interfaces.py",
-        ROOT / "src" / "acp" / "agent" / "connection.py",
-        ROOT / "src" / "acp" / "client" / "connection.py",
-    ]
-    subprocess.check_call([sys.executable, "-m", "ruff", "check", "--fix", *(str(path) for path in files)])  # noqa: S603
+def format_generated_files(target: gen_schema.SchemaTarget | None = None) -> None:
+    target = target or gen_schema.V1_TARGET
+    files = [target.schema_out, target.meta_out]
+    if target == gen_schema.V1_TARGET:
+        files.extend([
+            ROOT / "src" / "acp" / "interfaces.py",
+            ROOT / "src" / "acp" / "agent" / "connection.py",
+            ROOT / "src" / "acp" / "client" / "connection.py",
+        ])
+    subprocess.check_call(  # noqa: S603
+        [sys.executable, "-m", "ruff", "check", "--fix", "--exit-zero", *(str(path) for path in files)]
+    )
     subprocess.check_call([sys.executable, "-m", "ruff", "format", *(str(path) for path in files)])  # noqa: S603
 
 
-def _should_download(args: argparse.Namespace, version: str | None) -> bool:
+def _should_download(
+    args: argparse.Namespace, version: str | None, target: gen_schema.SchemaTarget | None = None
+) -> bool:
+    target = target or gen_schema.V1_TARGET
     env_override = os.environ.get("ACP_SCHEMA_DOWNLOAD")
     if env_override is not None:
         return env_override.lower() in {"1", "true", "yes"}
     if args.no_download:
         return False
     if version:
-        if not SCHEMA_JSON.exists() or not META_JSON.exists():
+        if not target.schema_json.exists() or not target.meta_json.exists():
             return True
-        cached = _cached_ref()
+        cached = _cached_ref(target)
         if args.force:
             return True
         return cached != resolve_ref(version)
-    return not (SCHEMA_JSON.exists() and META_JSON.exists())
+    return not (target.schema_json.exists() and target.meta_json.exists())
 
 
 def resolve_ref(version: str | None) -> str:
@@ -138,17 +146,23 @@ def resolve_ref(version: str | None) -> str:
     return f"refs/heads/{version}"
 
 
-def download_schema(repo: str, ref: str) -> None:
-    SCHEMA_DIR.mkdir(parents=True, exist_ok=True)
+def target_for_ref(ref: str | None) -> gen_schema.SchemaTarget:
+    match = re.fullmatch(SCHEMA_TAG_REF_RE, ref or "")
+    return gen_schema.V2_TARGET if match and match.group(1) == "2" else gen_schema.V1_TARGET
+
+
+def download_schema(repo: str, ref: str, target: gen_schema.SchemaTarget | None = None) -> None:
+    target = target or target_for_ref(ref)
+    target.schema_json.parent.mkdir(parents=True, exist_ok=True)
     try:
         schema_data, meta_data = fetch_schema_pair(repo, ref)
     except RuntimeError as exc:  # pragma: no cover - network error path
         print(exc, file=sys.stderr)
         sys.exit(1)
 
-    SCHEMA_JSON.write_text(json.dumps(schema_data, indent=2) + "\n", encoding="utf-8")
-    META_JSON.write_text(json.dumps(meta_data, indent=2) + "\n", encoding="utf-8")
-    VERSION_FILE.write_text(ref + "\n", encoding="utf-8")
+    target.schema_json.write_text(json.dumps(schema_data, indent=2) + "\n", encoding="utf-8")
+    target.meta_json.write_text(json.dumps(meta_data, indent=2) + "\n", encoding="utf-8")
+    target.version_file.write_text(ref + "\n", encoding="utf-8")
     print(f"Fetched schema and meta from {repo}@{ref}")
 
 
@@ -176,7 +190,7 @@ def schema_source_paths(ref: str) -> tuple[tuple[str, str], ...]:
     match = re.fullmatch(SCHEMA_TAG_REF_RE, ref)
     if match:
         if match.group(1) == "2":
-            return (V2_SCHEMA_PATHS, V1_SCHEMA_PATHS, LEGACY_SCHEMA_PATHS)
+            return (V2_SCHEMA_PATHS,)
         return (V1_SCHEMA_PATHS, LEGACY_SCHEMA_PATHS)
     return (LEGACY_SCHEMA_PATHS, V1_SCHEMA_PATHS)
 
@@ -189,9 +203,10 @@ def fetch_json(url: str) -> dict:
         raise RuntimeError(f"Failed to fetch {url}: {exc}") from exc
 
 
-def _cached_ref() -> str | None:
-    if VERSION_FILE.exists():
-        return VERSION_FILE.read_text(encoding="utf-8").strip() or None
+def _cached_ref(target: gen_schema.SchemaTarget | None = None) -> str | None:
+    target = target or gen_schema.V1_TARGET
+    if target.version_file.exists():
+        return target.version_file.read_text(encoding="utf-8").strip() or None
     return None
 
 

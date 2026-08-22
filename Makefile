@@ -18,7 +18,9 @@ check: ## Run code quality tools.
 	@echo "🚀 Linting code: Running pre-commit via prek"
 	@uv run prek run -a
 	@echo "🚀 Static type checking: Running ty"
-	@uv run ty check --exclude "src/acp/meta.py" --exclude "src/acp/schema.py" --exclude "examples/*.py"
+	@uv run ty check --exclude "src/acp/meta.py" --exclude "src/acp/schema.py" --exclude "src/acp/v2/meta.py" --exclude "src/acp/v2/schema.py" --exclude "examples/*.py"
+	@echo "🚀 Verifying generated code is current"
+	@uv run python -m pytest tests/test_generated_is_current.py -q
 	@echo "🚀 Checking for obsolete dependencies: Running deptry"
 	@uv run deptry src
 
