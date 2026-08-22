@@ -35,6 +35,7 @@ from .helpers import (
 from .meta import (
     AGENT_METHODS,
     CLIENT_METHODS,
+    PROTOCOL_METHODS,
     PROTOCOL_VERSION,
 )
 from .schema import (
@@ -121,6 +122,7 @@ __all__ = [  # noqa: RUF022
     "PROTOCOL_VERSION",
     "AGENT_METHODS",
     "CLIENT_METHODS",
+    "PROTOCOL_METHODS",
     # types
     "InitializeRequest",
     "InitializeResponse",

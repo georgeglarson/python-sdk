@@ -25,6 +25,12 @@ VERSION_FILE = SCHEMA_DIR / "VERSION"
 DEFAULT_REPO = "agentclientprotocol/agent-client-protocol"
 LEGACY_SCHEMA_PATHS = ("schema/schema.unstable.json", "schema/meta.unstable.json")
 V1_SCHEMA_PATHS = ("schema/v1/schema.unstable.json", "schema/v1/meta.unstable.json")
+V2_SCHEMA_PATHS = ("schema/v2/schema.unstable.json", "schema/v2/meta.unstable.json")
+
+# Schema releases are SemVer and may carry a prerelease suffix: every ACP v2 tag
+# so far is `schema-v2.0.0-alpha.N`.
+SCHEMA_TAG_RE = r"schema-v(\d+)\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?"
+SCHEMA_TAG_REF_RE = rf"refs/tags/{SCHEMA_TAG_RE}"
 
 
 def parse_args() -> argparse.Namespace:
@@ -124,9 +130,9 @@ def resolve_ref(version: str | None) -> str:
         return "refs/heads/main"
     if version.startswith("refs/"):
         return version
-    if re.fullmatch(r"schema-v\d+\.\d+\.\d+", version):
+    if re.fullmatch(SCHEMA_TAG_RE, version):
         return f"refs/tags/{version}"
-    if re.fullmatch(r"v?\d+\.\d+\.\d+", version):
+    if re.fullmatch(r"v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?", version):
         value = version if version.startswith("v") else f"v{version}"
         return f"refs/tags/{value}"
     return f"refs/heads/{version}"
@@ -161,7 +167,16 @@ def fetch_schema_pair(repo: str, ref: str) -> tuple[dict, dict]:
 
 
 def schema_source_paths(ref: str) -> tuple[tuple[str, str], ...]:
-    if re.fullmatch(r"refs/tags/schema-v\d+\.\d+\.\d+", ref):
+    """Candidate (schema, meta) paths to try, most likely first.
+
+    `fetch_schema_pair` walks these until one resolves, so an extra candidate
+    costs at most one failed fetch and never changes an outcome that already
+    worked.
+    """
+    match = re.fullmatch(SCHEMA_TAG_REF_RE, ref)
+    if match:
+        if match.group(1) == "2":
+            return (V2_SCHEMA_PATHS, V1_SCHEMA_PATHS, LEGACY_SCHEMA_PATHS)
         return (V1_SCHEMA_PATHS, LEGACY_SCHEMA_PATHS)
     return (LEGACY_SCHEMA_PATHS, V1_SCHEMA_PATHS)
 

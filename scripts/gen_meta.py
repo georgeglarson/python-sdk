@@ -22,6 +22,7 @@ def generate_meta() -> None:
     data = json.loads(meta_json.read_text("utf-8"))
     agent_methods = data.get("agentMethods", {})
     client_methods = data.get("clientMethods", {})
+    protocol_methods = data.get("protocolMethods", {})
     version = data.get("version", 1)
     header_lines = ["# Generated from schema/meta.json. Do not edit by hand."]
     if VERSION_FILE.exists():
@@ -34,6 +35,7 @@ def generate_meta() -> None:
         + "\n"
         + f"AGENT_METHODS = {agent_methods!r}\n"
         + f"CLIENT_METHODS = {client_methods!r}\n"
+        + f"PROTOCOL_METHODS = {protocol_methods!r}\n"
         + f"PROTOCOL_VERSION = {int(version)}\n",
         encoding="utf-8",
     )
