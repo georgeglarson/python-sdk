@@ -6,6 +6,7 @@ import json
 import re
 import sys
 import textwrap
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -14,9 +15,48 @@ from datamodel_code_generator.validators import ModelValidators, ValidatorDefini
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA_DIR = ROOT / "schema"
-SCHEMA_JSON = SCHEMA_DIR / "schema.json"
-VERSION_FILE = SCHEMA_DIR / "VERSION"
-SCHEMA_OUT = ROOT / "src" / "acp" / "schema.py"
+
+
+@dataclass(frozen=True)
+class SchemaTarget:
+    """One protocol version's generation inputs and outputs.
+
+    Generation used to read and write module-level paths, so a second protocol
+    version would have overwritten the first. Passing a target instead keeps
+    each version's files separate, in the same shape the TypeScript SDK's
+    generator uses for its version targets.
+    """
+
+    name: str
+    schema_json: Path
+    meta_json: Path
+    schema_out: Path
+    meta_out: Path
+    version_file: Path
+
+
+V1_TARGET = SchemaTarget(
+    name="v1",
+    schema_json=SCHEMA_DIR / "schema.json",
+    meta_json=SCHEMA_DIR / "meta.json",
+    schema_out=ROOT / "src" / "acp" / "schema.py",
+    meta_out=ROOT / "src" / "acp" / "meta.py",
+    version_file=SCHEMA_DIR / "VERSION",
+)
+V2_TARGET = SchemaTarget(
+    name="v2",
+    schema_json=SCHEMA_DIR / "v2" / "schema.json",
+    meta_json=SCHEMA_DIR / "v2" / "meta.json",
+    schema_out=ROOT / "src" / "acp" / "v2" / "schema.py",
+    meta_out=ROOT / "src" / "acp" / "v2" / "meta.py",
+    version_file=SCHEMA_DIR / "v2" / "VERSION",
+)
+SCHEMA_TARGETS: tuple[SchemaTarget, ...] = (V1_TARGET, V2_TARGET)
+
+# Retained so existing callers and scripts keep working unchanged.
+SCHEMA_JSON = V1_TARGET.schema_json
+VERSION_FILE = V1_TARGET.version_file
+SCHEMA_OUT = V1_TARGET.schema_out
 
 # Names for inline union members. ``None`` keeps members that are already named
 # through a direct schema reference. The preprocessing step promotes the others to
@@ -163,20 +203,22 @@ def main() -> None:
     generate_schema()
 
 
-def generate_schema() -> None:
-    if not SCHEMA_JSON.exists():
+def generate_schema(target: SchemaTarget | None = None) -> None:
+    target = target or V1_TARGET
+    if not target.schema_json.exists():
         print(
-            "Schema file missing. Ensure schema/schema.json exists (run gen_all.py --version to download).",
+            f"Schema file missing. Ensure {target.schema_json.relative_to(ROOT)} exists "
+            "(run gen_all.py --version to download).",
             file=sys.stderr,
         )
         sys.exit(1)
 
-    schema = _load_schema()
+    schema = _load_schema(target.schema_json)
     codegen_schema = _preprocess_schema_for_codegen(schema)
     generated = generate(
         codegen_schema,
         input_file_type=InputFileType.JsonSchema,
-        custom_file_header=_build_header(),
+        custom_file_header=_build_header(target),
         target_python_version=PythonVersion.PY_312,
         collapse_root_models=True,
         skip_root_model=True,
@@ -198,11 +240,12 @@ def generate_schema() -> None:
     if not isinstance(generated, str):
         raise TypeError("Schema generation did not produce a single Python module")
     content = postprocess_generated_schema(generated, schema)
-    SCHEMA_OUT.write_text(content, encoding="utf-8")
+    target.schema_out.parent.mkdir(parents=True, exist_ok=True)
+    target.schema_out.write_text(content, encoding="utf-8")
 
 
-def _load_schema() -> dict[str, Any]:
-    return json.loads(SCHEMA_JSON.read_text(encoding="utf-8"))
+def _load_schema(schema_json: Path | None = None) -> dict[str, Any]:
+    return json.loads((schema_json or SCHEMA_JSON).read_text(encoding="utf-8"))
 
 
 COMBINATOR_KEYS = ("oneOf", "anyOf")
@@ -376,10 +419,12 @@ def postprocess_generated_schema(content: str, schema: dict[str, Any]) -> str:
     return content.rstrip() + "\n"
 
 
-def _build_header() -> str:
-    header_lines = ["# Generated from schema/schema.json. Do not edit by hand."]
-    if VERSION_FILE.exists():
-        ref = VERSION_FILE.read_text(encoding="utf-8").strip()
+def _build_header(target: SchemaTarget | None = None) -> str:
+    target = target or V1_TARGET
+    source = target.schema_json.relative_to(ROOT).as_posix()
+    header_lines = [f"# Generated from {source}. Do not edit by hand."]
+    if target.version_file.exists():
+        ref = target.version_file.read_text(encoding="utf-8").strip()
         if ref:
             header_lines.append(f"# Schema ref: {ref}")
     return "\n".join(header_lines)
