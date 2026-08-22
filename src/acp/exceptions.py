@@ -34,6 +34,10 @@ class RequestError(Exception):
         return cls(-32603, "Internal error", data)
 
     @classmethod
+    def cancelled(cls, data: dict[str, Any] | None = None) -> RequestError:
+        return cls(-32800, "Cancelled", data)
+
+    @classmethod
     def auth_required(cls, data: dict[str, Any] | None = None) -> RequestError:
         return cls(-32000, "Authentication required", data)
 

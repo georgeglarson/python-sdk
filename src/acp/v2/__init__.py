@@ -8,12 +8,16 @@ Generated from ACP schema-v2.0.0-alpha.3.
 """
 
 from . import schema
+from .connection import AgentSideConnection
 from .meta import AGENT_METHODS, CLIENT_METHODS, PROTOCOL_METHODS, PROTOCOL_VERSION
+from .router import build_agent_router_v2
 
 __all__ = [
     "AGENT_METHODS",
     "CLIENT_METHODS",
     "PROTOCOL_METHODS",
     "PROTOCOL_VERSION",
+    "AgentSideConnection",
+    "build_agent_router_v2",
     "schema",
 ]

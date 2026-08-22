@@ -19,5 +19,5 @@ repos:
     hooks:
       - id: ruff-check
         args: [ --exit-non-zero-on-fix ]
-        exclude: ^src/acp/(meta|schema)\.py$
+        exclude: ^src/acp/(v2/)?(meta|schema)\.py$
       - id: ruff-format

@@ -81,6 +81,9 @@ class Connection:
         self._tasks = TaskSupervisor(source="acp.Connection")
         self._tasks.add_error_handler(self._on_task_error)
         self._queue = queue or InMemoryMessageQueue()
+        self._queued_request_ids: set[Any] = set()
+        self._cancelled_request_ids: set[Any] = set()
+        self._active_request_tasks: dict[Any, asyncio.Task[Any]] = {}
         self._closed = False
         self._disconnected = False
         # Two construction forms:
@@ -182,9 +185,13 @@ class Connection:
         method = message.get("method")
         has_id = "id" in message
         if method is not None and has_id:
+            self._queued_request_ids.add(message["id"])
             await self._queue.publish(RpcTask(RpcTaskKind.REQUEST, message))
             return
         if method is not None and not has_id:
+            if method == "$/cancel_request":
+                self._cancel_request(message.get("params"))
+                return
             await self._queue.publish(RpcTask(RpcTaskKind.NOTIFICATION, message))
             return
         if has_id:
@@ -213,12 +220,21 @@ class Connection:
 
     async def _run_request(self, message: dict[str, Any]) -> Any:
         payload: dict[str, Any] = {"jsonrpc": "2.0", "id": message["id"]}
+        request_id = message["id"]
+        self._queued_request_ids.discard(request_id)
+        task = asyncio.current_task()
+        if task is not None:
+            self._active_request_tasks[request_id] = task
         method = message["method"]
         with span_context(
             "acp.request",
             attributes={"method": method},
         ):
             try:
+                if request_id in self._cancelled_request_ids:
+                    if task is not None:
+                        task.cancel()
+                    await asyncio.sleep(0)
                 result = await self._handler(method, message.get("params"), False)
                 if isinstance(result, BaseModel):
                     result = result.model_dump(
@@ -231,6 +247,8 @@ class Connection:
                 await self._transport.send(payload)
                 self._notify_observers(StreamDirection.OUTGOING, payload)
                 return payload.get("result")
+            except asyncio.CancelledError:
+                return await self._handle_request_cancelled(request_id, payload)
             except RequestError as exc:
                 payload["error"] = exc.to_error_obj()
                 await self._transport.send(payload)
@@ -257,6 +275,27 @@ class Connection:
                 await self._transport.send(payload)
                 self._notify_observers(StreamDirection.OUTGOING, payload)
                 raise err from None
+            finally:
+                self._active_request_tasks.pop(request_id, None)
+                self._cancelled_request_ids.discard(request_id)
+
+    async def _handle_request_cancelled(self, request_id: Any, payload: dict[str, Any]) -> None:
+        if request_id not in self._cancelled_request_ids:
+            raise asyncio.CancelledError
+        payload["error"] = RequestError.cancelled().to_error_obj()
+        await self._transport.send(payload)
+        self._notify_observers(StreamDirection.OUTGOING, payload)
+
+    def _cancel_request(self, params: Any) -> None:
+        if not isinstance(params, dict) or "requestId" not in params:
+            return
+        request_id = params["requestId"]
+        task = self._active_request_tasks.get(request_id)
+        if task is not None:
+            self._cancelled_request_ids.add(request_id)
+            task.cancel()
+        elif request_id in self._queued_request_ids:
+            self._cancelled_request_ids.add(request_id)
 
     async def _run_notification(self, message: dict[str, Any]) -> None:
         method = message["method"]
